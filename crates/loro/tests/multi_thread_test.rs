@@ -77,6 +77,36 @@ mod loom_test {
     }
 
     #[test]
+    fn subscribing_while_an_event_is_sent() {
+        loom::model(|| {
+            let doc = LoroDoc::new();
+            let _first = doc.subscribe_root(std::sync::Arc::new(|_| {}));
+            let doc1 = doc.clone();
+            let doc2 = doc.clone();
+            let h0 = loom::thread::spawn(move || {
+                doc1.get_text("text").insert(0, "1").unwrap();
+                doc1.commit();
+            });
+            let h1 = loom::thread::spawn(move || {
+                let calls = std::sync::Arc::new(AtomicUsize::new(0));
+                let calls_clone = calls.clone();
+                let sub = doc2.subscribe_root(std::sync::Arc::new(move |_| {
+                    calls_clone.fetch_add(1, Ordering::SeqCst);
+                }));
+                (calls, sub)
+            });
+            h0.join().unwrap();
+            let (calls, _sub) = h1.join().unwrap();
+
+            let before = calls.load(Ordering::SeqCst);
+            assert!(before <= 1);
+            doc.get_text("text").insert(0, "2").unwrap();
+            doc.commit();
+            assert_eq!(calls.load(Ordering::SeqCst), before + 1);
+        });
+    }
+
+    #[test]
     fn concurrent_callbacks_modifying_same_doc() {
         loom::model(|| {
             let doc = LoroDoc::new();
