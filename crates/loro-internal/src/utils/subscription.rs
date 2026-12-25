@@ -1,4 +1,3 @@
-use either::Either;
 /*
 This file is modified from the original file in the following repo:
 https://github.com/zed-industries/zed
@@ -257,9 +256,21 @@ impl<EmitterKey, Callback> Clone for SubscriberSet<EmitterKey, Callback> {
 }
 
 struct SubscriberSetState<EmitterKey, Callback> {
-    subscribers: BTreeMap<EmitterKey, Either<BTreeMap<usize, Subscriber<Callback>>, ThreadId>>,
+    subscribers: BTreeMap<EmitterKey, Listeners<Callback>>,
     dropped_subscribers: BTreeSet<(EmitterKey, usize)>,
     next_subscriber_id: usize,
+}
+
+type SubscriberMap<Callback> = BTreeMap<usize, Subscriber<Callback>>;
+
+enum Listeners<Callback> {
+    Idle(SubscriberMap<Callback>),
+    /// `thread` has taken the listeners out and calls them without the lock.
+    Sending {
+        thread: ThreadId,
+        /// Came during this event, so they get only the later ones.
+        added: SubscriberMap<Callback>,
+    },
 }
 
 struct Subscriber<Callback> {
@@ -310,7 +321,7 @@ where
                     return;
                 };
 
-                if let Either::Left(subscribers) = subscribers {
+                if let Listeners::Idle(subscribers) = subscribers {
                     subscribers.remove(&subscriber_id);
                     if subscribers.is_empty() {
                         lock.subscribers.remove(&emitter_key);
@@ -329,19 +340,21 @@ where
             unsubscribe: Arc::downgrade(&inner_sub.unsubscribe),
         };
 
-        lock.subscribers
+        let (Listeners::Idle(subscribers)
+        | Listeners::Sending {
+            added: subscribers, ..
+        }) = lock
+            .subscribers
             .entry(emitter_key_1)
-            .or_insert_with(|| Either::Left(BTreeMap::new()))
-            .as_mut()
-            .unwrap_left()
-            .insert(
-                subscriber_id,
-                Subscriber {
-                    active: active.clone(),
-                    callback,
-                    _sub: inner_sub,
-                },
-            );
+            .or_insert_with(|| Listeners::Idle(BTreeMap::new()));
+        subscribers.insert(
+            subscriber_id,
+            Subscriber {
+                active: active.clone(),
+                callback,
+                _sub: inner_sub,
+            },
+        );
         (subscription, move || active.store(true, Ordering::Relaxed))
     }
 
@@ -350,7 +363,10 @@ where
         let mut lock = self.0.lock();
         let subscribers = lock.subscribers.remove(emitter);
         subscribers
-            .and_then(|x| x.left().map(|s| s.into_values()))
+            .and_then(|x| match x {
+                Listeners::Idle(subscribers) => Some(subscribers.into_values()),
+                Listeners::Sending { .. } => None,
+            })
             .into_iter()
             .flatten()
             .filter_map(|subscriber| {
@@ -363,8 +379,8 @@ where
     }
 
     pub fn is_recursive_calling(&self, emitter: &EmitterKey) -> bool {
-        if let Some(Either::Right(thread_id)) = self.0.lock().subscribers.get(emitter) {
-            *thread_id == thread::current().id()
+        if let Some(Listeners::Sending { thread, .. }) = self.0.lock().subscribers.get(emitter) {
+            *thread == thread::current().id()
         } else {
             false
         }
@@ -377,61 +393,47 @@ where
         emitter: &EmitterKey,
         f: &mut dyn FnMut(&mut Callback) -> bool,
     ) -> Result<(), SubscriptionError> {
-        let mut subscribers = {
-            let inner = loop {
-                let mut subscriber_set_state = self.0.lock();
-                let Some(set) = subscriber_set_state.subscribers.get_mut(emitter) else {
-                    return Ok(());
-                };
-                match set {
-                    Either::Left(_) => {
-                        break std::mem::replace(set, Either::Right(thread::current().id()))
-                            .unwrap_left();
-                    }
-                    Either::Right(lock_thread) => {
-                        if thread::current().id() == *lock_thread {
-                            return Err(SubscriptionError::CannotEmitEventDueToRecursiveCall);
-                        } else {
-                            // return Ok(());
-                            drop(subscriber_set_state);
-                            #[cfg(loom)]
-                            loom::thread::yield_now();
-                            #[cfg(not(loom))]
-                            std::thread::sleep(std::time::Duration::from_millis(10));
-                        }
+        let subscribers = loop {
+            let mut subscriber_set_state = self.0.lock();
+            let Some(set) = subscriber_set_state.subscribers.get_mut(emitter) else {
+                return Ok(());
+            };
+            match set {
+                Listeners::Idle(subscribers) => {
+                    let subscribers = mem::take(subscribers);
+                    *set = Listeners::Sending {
+                        thread: thread::current().id(),
+                        added: BTreeMap::new(),
+                    };
+                    break subscribers;
+                }
+                Listeners::Sending { thread, .. } => {
+                    if thread::current().id() == *thread {
+                        return Err(SubscriptionError::CannotEmitEventDueToRecursiveCall);
+                    } else {
+                        // return Ok(());
+                        drop(subscriber_set_state);
+                        #[cfg(loom)]
+                        loom::thread::yield_now();
+                        #[cfg(not(loom))]
+                        std::thread::sleep(std::time::Duration::from_millis(10));
                     }
                 }
-            };
-            inner
+            }
         };
 
-        subscribers.retain(|_, subscriber| {
+        let mut sending = SendingGuard {
+            set: self,
+            emitter,
+            subscribers,
+        };
+        sending.subscribers.retain(|_, subscriber| {
             if subscriber.active.load(Ordering::Relaxed) {
                 f(&mut subscriber.callback)
             } else {
                 true
             }
         });
-
-        let mut lock = self.0.lock();
-
-        // Add any new subscribers that were added while invoking the callback.
-        if let Some(Either::Left(new_subscribers)) = lock.subscribers.remove(emitter) {
-            subscribers.extend(new_subscribers);
-        }
-
-        // Remove any dropped subscriptions that were dropped while invoking the callback.
-        for (dropped_emitter, dropped_subscription_id) in mem::take(&mut lock.dropped_subscribers) {
-            if *emitter == dropped_emitter {
-                subscribers.remove(&dropped_subscription_id);
-            } else {
-                lock.dropped_subscribers
-                    .insert((dropped_emitter, dropped_subscription_id));
-            }
-        }
-
-        lock.subscribers
-            .insert(emitter.clone(), Either::Left(subscribers));
         Ok(())
     }
 
@@ -441,6 +443,49 @@ where
 
     pub fn may_include(&self, emitter: &EmitterKey) -> bool {
         self.0.lock().subscribers.contains_key(emitter)
+    }
+}
+
+/// Puts the listeners back when the sending ends, also when a callback panics: else each later
+/// event of this emitter would wait for ever.
+struct SendingGuard<'a, EmitterKey, Callback>
+where
+    EmitterKey: 'static + Ord + Clone + Debug + Send + Sync,
+    Callback: 'static + Send + Sync,
+{
+    set: &'a SubscriberSet<EmitterKey, Callback>,
+    emitter: &'a EmitterKey,
+    subscribers: SubscriberMap<Callback>,
+}
+
+impl<EmitterKey, Callback> Drop for SendingGuard<'_, EmitterKey, Callback>
+where
+    EmitterKey: 'static + Ord + Clone + Debug + Send + Sync,
+    Callback: 'static + Send + Sync,
+{
+    fn drop(&mut self) {
+        let mut subscribers = mem::take(&mut self.subscribers);
+        let mut lock = self.set.0.lock();
+
+        // Add any new subscribers that were added while invoking the callback.
+        if let Some(Listeners::Idle(added) | Listeners::Sending { added, .. }) =
+            lock.subscribers.remove(self.emitter)
+        {
+            subscribers.extend(added);
+        }
+
+        // Remove any dropped subscriptions that were dropped while invoking the callback.
+        for (dropped_emitter, dropped_subscription_id) in mem::take(&mut lock.dropped_subscribers) {
+            if *self.emitter == dropped_emitter {
+                subscribers.remove(&dropped_subscription_id);
+            } else {
+                lock.dropped_subscribers
+                    .insert((dropped_emitter, dropped_subscription_id));
+            }
+        }
+
+        lock.subscribers
+            .insert(self.emitter.clone(), Listeners::Idle(subscribers));
     }
 }
 
