@@ -798,27 +798,15 @@ impl AppDag {
             return false;
         }
 
-        if deps.is_empty() {
+        // A change that depends on a trimmed op can never be applied, because the lamport of
+        // that op is gone. This includes the deps of the shallow root itself.
+        if deps.is_empty() || deps.iter().any(|id| self.shallow_since_vv.includes_id(id)) {
             return true;
         }
 
         let shallow_vv = VersionVector::from_im_vv(&self.shallow_since_vv);
-        if let Some(vv) = self.frontiers_to_vv(deps) {
-            return !vv.includes_vv(&shallow_vv);
-        }
-
-        // Import only needs to reject updates whose causal source is older than
-        // the shallow root. A dependency set that touches the retained boundary
-        // can still be a valid post-root update, even when the rest of the deps
-        // are imported later in the same batch.
-        if deps
-            .iter()
-            .any(|id| self.shallow_since_frontiers.contains(&id))
-        {
-            return false;
-        }
-
-        deps.iter().any(|id| self.shallow_since_vv.includes_id(id))
+        self.frontiers_to_vv(deps)
+            .is_some_and(|vv| !vv.includes_vv(&shallow_vv))
     }
 
     /// Travel the ancestors of the given id, and call the callback for each node
